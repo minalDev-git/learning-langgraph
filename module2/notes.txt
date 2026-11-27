@@ -1,0 +1,127 @@
+When you define a LangGraph state graph, you specify a schema. The schema is just the structure and the types of the data the graph will use.
+All nodes are expected to communicate with that schema. We learned to use TypeDict to establish schema for the graph.
+
+// using TypeDict:
+from typing import TypedDict, Literal
+
+class TypeDictState(TypedDict):
+    name: str
+    mood: Literal["Happy","Sad"]
+
+But this is not the only way to do this. For e.g. Python's dataclass provides another way to define structure data. Dataclasses offer a concise syntax for creating classes 
+that are primarily used to store data.
+
+@dataclass
+class DataClassState:
+    name: str
+    mood: Literal["Happy","Sad"]
+
+Note we return a dictionary to perform state update, even though our state is a dataclass.This is possible b/c LangGraph stores each key of state obj separately
+The obj returned by the node only need to have keys (attributes) that match those in the state. We won't invoke the graph with a dict in this case.
+e.g invocation: graph.invoke(name="foo", mood="Sad").
+
+Now one of the problems with Dataclasses and TypedDicts is that the type hints are not actually enforced at runtime.This means you could potentially assign
+invalid values without raising an error.
+e.g invocation: graph.invoke(name="foo", mood="mad"). // this would not show an error event though the state has Literal["Happy","Sad"].
+
+So "Pydantic" is a really nice way to deal with this problem.
+Pydantic is a powerfull data validation and settings management library, using Python type annotations.
+It is particularly well-suited for defining state schemas in LangGraph due to its robust validation capabilities.
+Pydantic can perform validation to check whether data confirms to the specified types and constraints at runtime.
+
+-----------------------------------------REDUCERS: --------------------------------------------------
+Specify how state updates are performed on specific keys or channels in the state schema.
+By default LangGraph doesn't know the prefered way to update the state, so by default it overwrites the value.
+
+Let's look at a simple case where nodes branch. we made the folowing graph:
+
+builder = StateGraph(State)
+builder.add_node("node_1",node_1)
+builder.add_node("node_2",node_2)
+builder.add_node("node_3",node_3)
+
+builder.add_edge(START,"node_1")
+
+builder.add_edge("node_1","node_2")
+builder.add_edge("node_1","node_3")
+
+builder.add_edge("node_2",END)
+builder.add_edge("node_3",END)
+
+langgraph.errors.InvalidUpdateError: At key 'foo': Can receive only one value per step. Use an Annotated key to handle multiple values.
+
+We talked about steps previously. These 2 nodes: node_2 and node_3, run in parallel. So they are actually part of the same step. I am trying to update 
+the same "foo" key in both of these nodes, but we see that this causes a problem.
+
+If I'm incrementing the same shared state key in both places at the same time, it's ambigious as to which one I keep? <-- reason of InvalidUpdateError
+It can only recieve one update per step. If you try to make simultaneous updates to the same key in the same step, it's ambigious by default b/c you are
+trying to overwrite the value with two different nodes at the same time. So this is where REDUCERS come into play.
+
+REDUCERS give us a general way to address this problem and other problems b/c they allow us to specify how to perform state updates.
+Now all we need to do is, when we define our state schema, we just need to supply "Annotated" type to our key, and include a reducer function.
+This (reducer function for the example) when applied to lists, will perform a list concatenation. So we can say our state key "foo",is a list of events,
+and we're going to concatenate values to that as we proceed through our graph.
+
+So that's how reducers are extremely useful and critical in cases where you have branching and need to perform state updates simultaneously in multiple nodes
+in one step.
+
+Exception: Now if I pass print(graph.invoke({"foo": None})), so you cannot do concatenation on NoneType. So you can have certain cases where the input value is 
+invalid given our current reducer. This motivates the need of "custom reducers".
+Sometimes we want actually to define custom reducers to handle particular types of updates. In this particular case, an edge case around handling null inputs.
+We can just define an arbitary function that handles safely combining multiple lists, and we can simply use that as our reducer in our state schema.
+
+class CustomReducerState(TypedDict):
+    foo: Annotated[list[int],reduce_list] # using our custom reducer function
+
+def node_1(state: CustomReducerState)-> CustomReducerState:
+    print("__Node1 __")
+    return {"foo": [2]}
+
+# Build Graph
+builder = StateGraph(CustomReducerState)
+builder.add_node("node_1",node_1)
+
+# Logic
+builder.add_edge(START,"node_1")
+builder.add_edge("node_1",END)
+
+# Add
+graph = builder.compile()
+
+try:
+    print(graph.invoke({"foo": None})) # type: ignore
+except TypeError as e:
+    print(f"TypeError occured! {e}")
+
+------------------------------- CHATBOT WITH SUMMARIZING MESSAGES & MEMORY (in-chat memory) -----------------------------------
+Built a CHATBOT that supports long-running conversations in two different ways.
+1. Memory: we used a in-memory checkpointer that allows us to persists the memory of the conversation, as long asthe session is in existence.
+2. Summarization: of the chat msgs after some no of msgs have been created, which reduces the overall token usage, 
+making it more feasible to have long-running conversations.
+
+We've covered how to customize graph state schema and reducer and also shown a number of ways to filter and trim msgs in graph state.
+Rather than just filtering/trimming msgs,we'll show how to use LLMs to produce a running summary of the conversation.
+This allow us to retain a compressed representation of the full conversation, rather than just removing it with filtering/trimming
+
+Recall that state is transient to single graph execution. This limits our ability to have multi-turn conversations with interruptions.
+We can use persistence to address this. LangGraph can use a checkpointer to automaticaaly save the graph state after each step.
+This built-in persistence layer gives us memory, allowing LangGraph to pickup from the last state update.One of the easiest way to work with 
+this is MemorySaver, an in-memory-key-value store for graph state. All we need to do is compile the graph with a checkpointer, and our graph has memory.
+The checkpointer saves the state at each step as a checkpoint. These checkpoints can be grouped into a thread of conversations. Thread captures
+grouped collections os state. We use configurable to set a thread_id. We can pickup the conversation from mid, bcuz we have the thread. 
+The config with thread_id will allow us to proceed from the previously logged state.
+
+In LangSmith we see a few different independent graph invocations for each of our inputs. We used external memory to persist these conversations across
+each invocation. We see that the model has the full conversation in state (msg history).we actually appended the user's initial input to that full conversation
+that lives in state, which is then passed to the LLM. This whole thing worked bcuz the checkpointers saved all these updates, and we are just appending the most 
+recent input to the saved state.
+
+------------------------------- CHATBOT WITH SUMMARIZING MESSAGES & MEMORY (external memory) -----------------------------------
+The above chatbot can't persist indefinitely, It only live throughout the lifetime of our vscode python file here bcuz we are using in-memory checkpointer
+LangGraph supports a few checkpointers that work with external daatabases. A good starting point is SqliteSaver checkpointer.
+The conversation is saved in a local daatabase, so it is persisted over time. If we were using in-memory checkpointer, 
+the history would be reoved upon restart of the python file, but now the state is saved locally.
+
+So LangGraph Studio has its own built-in persistence layer that you can utilize. It gives you kind of similar functionality across different sessions.
+This chatbot.py file is going to be packaged by the API, and it's going to add a persistence layer automaticaaly for us, that can be used with Studio 
+(in this case it is Postgres)

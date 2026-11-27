@@ -35,7 +35,7 @@ checkpointers save the state of the graph at each step, as this checkpoint:
 So the key thing to know is that the checkpointer at every step in our graph, will write a checkpoint, which contains the state of the graph at that point.
 And these checkpointers can be associated together in what we call a thread. So the thread is basically a collection of checkpoints.
 
-When we use memory we need to specify a thread_id. The thread_id will store our collection of Graph states. We can access that thread in the future using this thread_id.
+When we use memory, we need to specify a thread_id. The thread_id will store our collection of Graph states. We can access that thread in the future using this thread_id.
 Control Flow of nodes and edges:
 Super-Steps: Each sequential node is a separate super-step, while parallel nodes share the same super-step. 
 Checkpoints: State and metadata are packaged at every super-step
