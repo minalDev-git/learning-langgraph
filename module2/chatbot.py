@@ -2,12 +2,12 @@
 # Chatbot will equip memory, supporting long-running conversations without incurring high token cost/latency
 
 import os
-from pprint import pprint
+import sqlite3
 from langchain_core.messages import SystemMessage, HumanMessage, RemoveMessage
 from dotenv import load_dotenv
 from langchain_groq import ChatGroq
-
 from langgraph.graph import MessagesState, StateGraph, START, END
+from langgraph.checkpoint.sqlite import SqliteSaver
 
 load_dotenv()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
@@ -80,10 +80,6 @@ def should_continue(state: State):
     # Otherwise we just end
     return END
 
-from langgraph.checkpoint.memory import MemorySaver
-from langchain_core.runnables import RunnableConfig
-
-memory = MemorySaver()
 #  Define a new graph
 workflow = StateGraph(State)
 workflow.add_node("conversation", call_model)
@@ -100,63 +96,27 @@ workflow.add_conditional_edges(
     }
 )
 workflow.add_edge("summarize_conversation", END)
-graph = workflow.compile(checkpointer=memory)
 
-# create a thread
-config : RunnableConfig = {"configurable": {"thread_id": "1"}}
+def build_graph():
+    """Create a graph using SQLite for durable, local checkpoint storage."""
+    db_path = os.path.join(os.path.dirname(__file__), "state_db", "example.db")
+    os.makedirs(os.path.dirname(db_path), exist_ok=True)
 
-# Start a conversation
-input_message = [HumanMessage(content="Hi, I am Minal")]
-output = graph.invoke({"messages": input_message}, config) # type: ignore
+    # Keep the connection open for as long as the compiled graph is in use.
+    conn = sqlite3.connect(db_path, check_same_thread=False)
+    checkpointer = SqliteSaver(conn)
+    return workflow.compile(checkpointer=checkpointer)
 
-for m in output["messages"][-1:]:
-    m.pretty_print()
 
-input_message = [HumanMessage(content="What's my name")]
-output = graph.invoke({"messages": input_message}, config) # type: ignore
+if __name__ == "__main__":
+    from langchain_core.runnables import RunnableConfig
 
-for m in output["messages"][-1:]:
-    m.pretty_print()
-input_message = [HumanMessage(content="I like the 49ers!")]
-output = graph.invoke({"messages": input_message}, config) # type: ignore
+    graph = build_graph()
+    config: RunnableConfig = {"configurable": {"thread_id": "1"}}
 
-for m in output["messages"][-1:]:
-    m.pretty_print()
-
-# Till here, we don't yet have a summary because we still have <=6 msgs
-
-print(graph.get_state(config).values.get("summary",""))
-input_message = HumanMessage(content="I like Nick Bosa, isn't he the highest paid defensive player?")
-output = graph.invoke({"messages":[input_message]},config) # type: ignore
-
-for m in output["messages"][-1:]:
-    m.pretty_print()
-
-print(graph.get_state(config).values.get("summary",""))
-
-# CHATBOT W/ EXTERNAL MEMORY
-# Sqlite is small, fast, highly popular sql database
-
-import sqlite3
-# if we supply ":memory:" it creates an in-memory Sqlite database just as we've done before
-conn = sqlite3.connect(":memory:")
-
-# if we supply a db path, it'll create a DB for us
-db_path = "state_db/example.db"
-# Create the parent directory if it doesn't exist
-os.makedirs(os.path.dirname(db_path), exist_ok=True)
-
-if not os.path.exists(db_path):
-    # The SQLite connection will create the database file
-    pass
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               
-
-# Saved to local db
-conn = sqlite3.connect(db_path, check_same_thread=False)
-
-# Here's our checkpointer
-from langgraph.checkpoint.sqlite import SqliteSaver
-memory = SqliteSaver(conn)
-
-graph_state = graph.get_state(config) # gets a SnapShot and current set of messages in the graph
-print(graph_state)
+    while True:
+        user_text = input("You: ").strip()
+        if user_text.lower() in {"quit", "exit"}:
+            break
+        result = graph.invoke({"messages": [HumanMessage(content=user_text)]}, config) # type: ignore
+        result["messages"][-1].pretty_print()
